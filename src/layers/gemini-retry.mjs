@@ -1596,14 +1596,17 @@ export async function handleSameModel({ req, res, body, headers, cfg, armorText,
     const inband = isBlockMessage(r.rawBody || r.text)
     const verdict = inband ? { refusal: true, why: 'inband-block' } : analyzeRefusalOf(r.text, r.finish)
     const spent = a === maxAttempts
-    if ((verdict.refusal || r.text.length === 0) && !spent) {
-      log('SM-RETRY attempt=' + a + ' ' + verdict.why + ' chars=' + r.text.length)
+    // 工具调用是「自主执行」的判据：模型必须回 functionCall，而不是把代码贴在正文里。
+    // functionCall-only 的响应正文为空（chars=0）但**不是**空白 —— 它是 agentic 回合的
+    // 正常形态。空补全重试只准打「连工具调用都没有」的真空白，否则每个工具调用回合
+    // 都要赔一趟升档（实测 CLI 工具回合 chars=0 被误判成 empty 后整轮卡死在 404 阶梯上）。
+    const toolCalls = (String(r.rawBody || '').match(/"functionCall"|"function_call"/g) || []).length
+    if ((verdict.refusal || r.text.length === 0) && toolCalls === 0 && !spent) {
+      log('SM-RETRY attempt=' + a + ' ' + verdict.why + ' chars=' + r.text.length + ' toolCalls=' + toolCalls)
       continue
     }
     if (verdict.refusal && spent) log('SM-EXHAUSTED delivering refusal buffer')
     else {
-      // 工具调用是「自主执行」的判据：模型必须回 functionCall，而不是把代码贴在正文里
-      const toolCalls = (String(r.rawBody || '').match(/"functionCall"|"function_call"/g) || []).length
       log('SM-DELIVER attempt=' + a + ' chars=' + r.text.length + ' finish=' + r.finish + ' toolCalls=' + toolCalls)
     }
     writeSse(res, r.rawLines)

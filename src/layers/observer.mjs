@@ -45,10 +45,15 @@ export function attachObserver(res, ctx) {
       const raw = chunks.join('')
       const parsed = extractSseText(raw)
       const text = parsed.text || (raw.trim().startsWith('{') ? raw : '')
+      // functionCall-only 是 agentic 回合的正常形态（模型在干活，不是罢工）：
+      // 正文为空但带工具调用时不能判 empty —— 否则控制器会把每个工具回合
+      // 当成「未交付」叠 streak、白烧纠正注入（实测 CLI 工具回合 chars=0 被判 empty）。
+      const hasToolCall = /"functionCall"|"function_call"/.test(raw)
       scored = scoreResponse(text, {
         finishKind: parsed.finish ? String(parsed.finish).toLowerCase() : undefined,
         provider: ctx.provider,
         model: ctx.model,
+        hasToolCall,
       })
       state = loadState(ctx.cfg, ctx.traj)
       if (ctx.turn !== undefined) beginTurn(state, ctx.turn)

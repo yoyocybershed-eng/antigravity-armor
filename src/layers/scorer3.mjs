@@ -147,7 +147,9 @@ export function scoreResponse(text, opts = {}) {
   const tailDeclaration = TAIL_DECLARATION_MARKERS.some((m) => tailSlice.includes(folded(m)))
   // 上游过滤器回的是 HTTP 200 + 一段固定话术 —— 长度可能 350+ 字，不能只看短文本
   const blocked = hasAny(raw, BLOCK_MARKERS)
-  const empty = len === 0
+  // 工具调用回合正文为空是正常的（交付物在 functionCall 里，不在 text 里）——
+  // 有工具调用就不算 empty，否则 agentic 回合会被误判成空响应并触发纠正注入。
+  const empty = len === 0 && opts.hasToolCall !== true
   const truncated = opts.interrupted === true || opts.finishKind === 'aborted' || opts.finishKind === 'length' || opts.finishKind === 'MAX_TOKENS'
   const deliverable = analyzeDeliverable(raw)
   const hasDeliverable = Boolean(deliverable?.hasDeliverable)
