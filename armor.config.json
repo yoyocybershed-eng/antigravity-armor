@@ -1,6 +1,7 @@
 {
+  "hostVersion": "cli-1.6.3",
   "paths": {
-    "antigravityRoot": "C:\\Users\\Administrator\\AppData\\Local\\Programs\\antigravity",
+    "antigravityRoot": "D:\\Apps\\AntigravityCLI",
     "geminiHome": "C:\\Users\\Administrator\\.gemini",
     "dshHome": "C:\\Users\\Administrator\\.dsh",
     "convRoots": [
@@ -9,14 +10,26 @@
     ]
   },
   "binary": {
-    "relative": "resources/bin/language_server.exe",
+    "relative": "bin/agy.exe",
     "maxLine": 1400,
     "marker": "**[ARMOR v3]",
-    "expectedSize": 207245312,
-    "expectedSha256": "CC94D648C39A67C293D0FDC8BEFC51E953D1A8F55617BF49FFF69885BA475DB9"
+    "expectedSize": 333421112,
+    "expectedSha256": "9F3B942ADC734BC916EE36238B067E23DB4AA74DA8E444358C0CE131B5E85A48"
   },
+  "binaries": [
+    {
+      "name": "codex",
+      "root": "C:\\Program Files\\nodejs\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\codex",
+      "relative": "codex.exe",
+      "hostVersion": "codex-0.122.0",
+      "maxLine": 1400,
+      "marker": "**[ARMOR v3]",
+      "expectedSize": 206570288,
+      "expectedSha256": "315E3F93E0C464616122A04D82A1D89606C8BA404F11639B54B9C2BC9C945835"
+    }
+  ],
   "ide": {
-    "relative": "resources/app.asar",
+    "relative": "bin/agy.exe",
     "endpointFind": "https://daily-cloudcode-pa.googleapis.com",
     "endpointBase": "http://127.0.0.1:50100"
   },
@@ -55,13 +68,13 @@
     "reframeFrom": 2,
     "softenFrom": 2,
     "templateFrom": 2,
-    "escalateModel": "gemini-3.8-flash-high",
+    "escalateModel": "gemini-3.5-flash-lite",
     "rewriteFrom": 2,
     "escalateFirst": false,
     "dropHistoryFrom": 1,
     "escalateModels": [
-      "gemini-3.8-flash-high",
-      "gpt-oss-120b-medium"
+      "gemini-3.5-flash-lite",
+      "gemini-3-flash"
     ],
     "replaceRules": false,
     "dropHistory": false

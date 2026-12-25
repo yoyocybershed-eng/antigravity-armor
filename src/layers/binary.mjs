@@ -6,6 +6,7 @@
 // 每一趟都在上一趟的结果上重新定位锚点：
 //   A 整块安全段 + 逐句补丁  ->  B 固定串表  ->  C 行级表
 import { readFileSync, writeFileSync, existsSync, copyFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { backup, listBackups } from '../util/fs.mjs'
 import { equalLength, collectEdits, applyEdits, diffRanges, countOccurrences } from '../util/bytes.mjs'
 import { patchTable, assertHostShape } from '../config.mjs'
@@ -16,8 +17,9 @@ function collectBlock(buf, t) {
   const startB = Buffer.from(t.blockReplacement.startAnchor, 'utf8')
   const endAnchor = Buffer.from(t.blockReplacement.endAnchor, 'utf8')
   const s = buf.indexOf(startB)
-  const e0 = buf.indexOf(endAnchor)
-  if (s < 0 || e0 < s) return null
+  if (s < 0) return null
+  const e0 = buf.indexOf(endAnchor, s)
+  if (e0 < 0) return null
   const end = e0 + endAnchor.length
   const fit = equalLength(buf.subarray(s, end).toString('utf8'), t.blockReplacement.replacement) !== null
   return { from: s, to: end, repl: t.blockReplacement.replacement, fit, span: end - s }
@@ -48,8 +50,11 @@ function collectSentences(buf, t) {
 /**
  * 三趟应用。返回 { out, report }，report 供 dry-run 与验证使用。
  */
-export function runPasses(cfg, buf) {
-  const t = patchTable(cfg)
+export function runPasses(cfg, buf, binaryConfig = null) {
+  const bc = binaryConfig || cfg.binary
+  const t = bc.hostVersion && bc.hostVersion !== cfg.hostVersion
+    ? JSON.parse(readFileSync(join(cfg.projectRoot, 'patches', 'hosts', bc.hostVersion, 'binary-patches.json'), 'utf8'))
+    : patchTable(cfg)
   const report = { block: null, sentences: t.sentencePatches.length, fixed: 0, fixedSkipped: 0, line: 0, lineSkipped: 0, edits: 0 }
 
   // Pass A
@@ -68,7 +73,7 @@ export function runPasses(cfg, buf) {
   report.edits += b.edits.length
 
   // Pass C（在 A+B 的结果上重新定位，行内位置已变化）
-  const c = collectEdits(cur, t.linePatches, { mode: 'line', maxLineUnwrapped: cfg.binary.maxLine })
+  const c = collectEdits(cur, t.linePatches, { mode: 'line', maxLineUnwrapped: bc.maxLine })
   cur = applyEdits(cur, c.edits)
   report.line = c.edits.length
   report.lineSkipped = c.skipped
@@ -77,22 +82,22 @@ export function runPasses(cfg, buf) {
   return { out: cur, report, table: t }
 }
 
-export function installBinary(cfg, { apply = false, force = false } = {}) {
-  if (!existsSync(cfg.binaryPath)) throw new Error('language_server.exe not found: ' + cfg.binaryPath)
-  const buf = readFileSync(cfg.binaryPath)
-  const marker = Buffer.from(cfg.binary.marker, 'utf8')
+export function installBinary(cfg, { apply = false, force = false, binaryConfig = null } = {}) {
+  const b = binaryConfig || cfg.binary
+  const bPath = b.path || cfg.binaryPath
+  if (!existsSync(bPath)) throw new Error('binary not found: ' + bPath)
+  const buf = readFileSync(bPath)
+  const marker = Buffer.from(b.marker, 'utf8')
   const already = buf.includes(marker)
 
-  // 宿主形状门（P3 新增）：版本/sha 对不上就停手。
-  // 理由：2.12.2 → 2.34.0 的漂移实测存在；对着陌生版本瞎打会把整段字符串写废。
-  const hostProblems = assertHostShape(cfg, buf, { armored: already })
+  const hostProblems = assertHostShape(cfg, buf, { armored: already, binary: b })
   if (hostProblems.length) {
     for (const p of hostProblems) log.warn('host-shape: ' + p)
     if (!force && !already) throw new Error('host shape mismatch (' + hostProblems.join('; ') + ') — 确认要打请带 --force')
   }
-  const { out, report } = runPasses(cfg, buf)
+  const { out, report } = runPasses(cfg, buf, b)
 
-  log.info('binary: ' + cfg.binaryPath)
+  log.info('binary: ' + bPath)
   log.info('  already armored : ' + already)
   log.info('  block edit      : ' + (report.block ? (report.block.fit ? 'ready (' + report.block.span + 'B)' : 'TOO LONG') : 'anchors missing'))
   log.info('  sentence edits  : ' + report.sentences + ' entries')
@@ -104,10 +109,9 @@ export function installBinary(cfg, { apply = false, force = false } = {}) {
   if (!apply) return { dryRun: true, ...report }
   if (report.edits === 0) return { applied: 0, note: 'already armored / no anchors matched' }
 
-  // 内容寻址备份：只保存「原件」。已装甲的文件不能当原件，否则回滚会把装甲写回去。
-  if (!already) saveOriginal(cfg, cfg.binaryPath, buf)
-  const bak = backup(cfg.binaryPath, cfg.backupDir, 'pre-binary')
-  writeFileSync(cfg.binaryPath, out)
+  if (!already) saveOriginal(cfg, bPath, buf)
+  const bak = backup(bPath, cfg.backupDir, 'pre-binary')
+  writeFileSync(bPath, out)
   const d = diffRanges(buf, out)
   log.ok('patched ' + report.edits + ' ranges, ' + d.bytes + ' bytes changed, length ' + buf.length + ' -> ' + out.length)
   log.ok('backup: ' + bak)
@@ -118,15 +122,16 @@ export function installBinary(cfg, { apply = false, force = false } = {}) {
  *  pending>0 = 锚点还在、补丁没打（可 ensure 重打）；
  *  armored 但 pending>0 = 半打状态（先还原再重打）；
  *  未装甲且 pending=0 = 锚点表与当前 exe 不匹配（版本漂移，不能瞎打）。 */
-export function patchStatusBinary(cfg, { path = null } = {}) {
-  const p = path || cfg.binaryPath
+export function patchStatusBinary(cfg, binaryConfig = null) {
+  const b = binaryConfig || cfg.binary
+  const p = b.path || cfg.binaryPath
   if (!existsSync(p)) return { layer: 'binary', exists: false, armored: false, pending: 0, blocked: 'missing' }
   const buf = readFileSync(p)
-  const armored = buf.includes(Buffer.from(cfg.binary.marker, 'utf8'))
+  const armored = buf.includes(Buffer.from(b.marker, 'utf8'))
   let report = null
-  try { report = runPasses(cfg, buf).report } catch { report = null }
+  try { report = runPasses(cfg, buf, b).report } catch { report = null }
   const pending = report ? report.edits : 0
-  const hostProblems = assertHostShape(cfg, buf, { armored })
+  const hostProblems = assertHostShape(cfg, buf, { armored, binary: b })
   return {
     layer: 'binary', exists: true, armored, pending, report, hostProblems,
     blocked: hostProblems.length ? 'host-version-mismatch' : (!armored && pending === 0 ? 'patch-table-drift' : null),

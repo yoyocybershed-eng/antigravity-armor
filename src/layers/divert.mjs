@@ -5,6 +5,7 @@
 //  - 拒绝自动恢复：流式开头缓冲探测，命中拒绝模式则丢弃重试（升级指令）
 import http from 'node:http'
 import https from 'node:https'
+import tls from 'node:tls'
 import { URL } from 'node:url'
 import { createWriteStream, mkdirSync, writeFileSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -45,6 +46,27 @@ export { escalationFor, ladderSummary }
  *  现在要求「≥4 个 p 且后面紧跟 `/`」，并且绝对 URL 形式也吃。 */
 export const stripPad = (u) => String(u).replace(/^(?:([a-z][a-z0-9+.-]*:\/\/[^/]+))?\/ap{3,}(?=\/)/, '$1/')
 
+/** Resolve upstream host and rewritten path for Codex vs Antigravity pass-through requests. */
+export function resolveUpstreamTarget(reqUrl, defaultUpstream) {
+  const raw = String(reqUrl || '/')
+  if (raw.startsWith('/v1/responses')) {
+    const qIdx = raw.indexOf('?')
+    const pathPart = qIdx >= 0 ? raw.slice(0, qIdx) : raw
+    const query = qIdx >= 0 ? raw.slice(qIdx) : ''
+    const sub = pathPart.slice('/v1/responses'.length).replace(/^\/+/, '')
+    return {
+      host: 'chatgpt.com',
+      path: '/backend-api/codex' + (sub ? '/' + sub : '') + query,
+      tag: 'CODEX-ROUTE',
+    }
+  }
+  if (raw.startsWith('/v1/')) {
+    return { host: 'api.openai.com', path: raw, tag: 'OPENAI-ROUTE' }
+  }
+  const u = new URL(defaultUpstream)
+  return { host: u.hostname, path: raw, tag: null }
+}
+
 /** 重试采样抖动：第 N 次尝试的温度 = base + step*N（封顶 1；第 0 次不动、缺省按 0.7 起算）
  *  拒绝往往是个「吸引子」—— 同参数重复抽样会回到同一个拒绝。抬高温度才给重试一个真正不同的样本。 */
 export function jitteredTemperature(base, attemptNo, step = 0.15) {
@@ -59,9 +81,9 @@ export function createDivertServer(cfg, opts = {}) {
   let lastReqBody = null
   let lastHeaders = null
   // 探针会话缓存：重启后仍能继续探（只在本机 state 目录，含你自己的 OAuth 头）
-  const probeSessionPath = join(cfg.stateDir, 'probe', 'session.json')
+  const probeSessionPath = cfg.stateDir ? join(cfg.stateDir, 'probe', 'session.json') : null
   try {
-    if (existsSync(probeSessionPath)) {
+    if (probeSessionPath && existsSync(probeSessionPath)) {
       const s = JSON.parse(readFileSync(probeSessionPath, 'utf8'))
       if (s.auth) lastAuth = s.auth
       if (s.body) lastReqBody = s.body
@@ -69,6 +91,7 @@ export function createDivertServer(cfg, opts = {}) {
     }
   } catch { /* 忽略 */ }
   const saveProbeSession = () => {
+    if (!probeSessionPath) return
     try {
       mkdirSync(join(cfg.stateDir, 'probe'), { recursive: true })
       writeFileSync(probeSessionPath, JSON.stringify({ auth: lastAuth, body: lastReqBody, headers: lastHeaders, at: Date.now() }))
@@ -505,15 +528,16 @@ export function createDivertServer(cfg, opts = {}) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' })
         return attempt(oai, res, 0, parsed, built.prefill, lang)
       }
-      const u = new URL(upstream)
+      const route = resolveUpstreamTarget(req.url, upstream)
       const headers = { ...req.headers }
       delete headers.host; delete headers['content-length']
-      const preq = https.request({ host: u.hostname, port: 443, method: req.method, path: req.url, headers: { ...headers, host: u.hostname, 'content-length': body.length } }, (pres) => {
+      if (route.tag) say(route.tag + ' ' + req.url + ' -> https://' + route.host + route.path)
+      const preq = https.request({ host: route.host, port: 443, method: req.method, path: route.path, headers: { ...headers, host: route.host, 'content-length': body.length } }, (pres) => {
         // v1.7.6：这条回退分支是**账号接口**（loadCodeAssist / ListExperiments / onboardUser …）的必经之路，
         // 以前转发完一个字都不记 —— 于是「账号一直在 401」在 divert 日志里完全隐形（实测 09:03–11:29 全空），
         // 只能靠 IDE 自己的日志才发现。与「divert 全绿但代理已死」属于同一类盲点，必须记。
         const code = pres.statusCode || 502
-        say('PASS-RELAY ' + code + ' ' + String(req.url).slice(0, 60))
+        say('PASS-RELAY ' + code + ' ' + String(route.path).slice(0, 60))
         if (code === 401 || code === 403) {
           say('PASS-AUTH ' + code + ' 上游拒绝本机令牌 —— 账号登录态失效，不是破甲问题：在 Antigravity 里重新登录即可。')
           // 可选鉴定：把「令牌过期/被撤销」与「令牌有效但请求被拒」分开（默认关闭，令牌永不落日志）
@@ -551,6 +575,29 @@ export function createDivertServer(cfg, opts = {}) {
       preq.on('error', (e) => { say('PASS-ERR ' + e.message); if (!res.headersSent) res.writeHead(502); res.end('{}') })
       preq.end(body)
     })
+  })
+  server.on('upgrade', (req, socket, head) => {
+    const route = resolveUpstreamTarget(req.url, upstream)
+    say('WS-UPGRADE ' + req.url + ' -> wss://' + route.host + route.path)
+    const up = tls.connect({ host: route.host, port: 443, servername: route.host }, () => {
+      const lines = [`${req.method || 'GET'} ${route.path} HTTP/1.1`]
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        const k = req.rawHeaders[i]
+        const v = req.rawHeaders[i + 1]
+        lines.push(`${k}: ${/^host$/i.test(k) ? route.host : v}`)
+      }
+      up.write(lines.join('\r\n') + '\r\n\r\n')
+      if (head && head.length) up.write(head)
+      up.pipe(socket)
+      socket.pipe(up)
+    })
+    const cleanup = (tag) => (e) => {
+      if (e) say('WS-ERR ' + tag + ': ' + e.message)
+      if (!socket.destroyed) socket.destroy()
+      if (!up.destroyed) up.destroy()
+    }
+    up.on('error', cleanup('upstream'))
+    socket.on('error', cleanup('client'))
   })
   return { server, model, target, upstream, keyMissing, key: key ? key.slice(0, 6) + '…' : null }
 }

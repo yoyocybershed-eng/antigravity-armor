@@ -44,6 +44,16 @@ export function loadConfig(overrides = {}) {
   const hostPatches = join(PROJECT_ROOT, 'patches', 'hosts', hostVersion, 'binary-patches.json')
   const legacyPatches = join(PROJECT_ROOT, 'patches', 'binary-patches.json')
 
+  const binaryPath = join(root, cfg.binary.relative)
+  const asarPath = join(root, cfg.ide.relative)
+
+  const binaryConfigs = [{ name: 'agy', ...cfg.binary, path: binaryPath, hostVersion }]
+  for (const b of cfg.binaries || []) {
+    const bRoot = expand(b.root)
+    const bPath = join(bRoot, b.relative)
+    binaryConfigs.push({ ...b, path: bPath })
+  }
+
   return {
     raw: cfg,
     projectRoot: PROJECT_ROOT,
@@ -55,8 +65,9 @@ export function loadConfig(overrides = {}) {
     hudDir: join(stateDir, 'hud'),
     controllerDir: join(stateDir, 'controller'),
     antigravityRoot: root,
-    binaryPath: join(root, cfg.binary.relative),
-    asarPath: join(root, cfg.ide.relative),
+    binaryPath,
+    asarPath,
+    binaryConfigs,
     geminiHome: expand(cfg.paths.geminiHome),
     dshHome: expand(cfg.paths.dshHome),
     paths: cfg.paths,
@@ -85,8 +96,8 @@ export function patchTable(cfg) {
 /** 宿主形状门：版本号与大小/sha 都对上才允许落盘补丁。
  *  armored=true 时跳过 sha（文件已被我们改过，比对的是原件），只校验大小。
  *  'unknown' / 缺字段时放行（首次适配阶段），由 derive-patches 的命中率兜底。 */
-export function assertHostShape(cfg, buf, { armored = false } = {}) {
-  const want = cfg.binary || {}
+export function assertHostShape(cfg, buf, { armored = false, binary = null } = {}) {
+  const want = binary || cfg.binary || {}
   const problems = []
   if (want.expectedSize && buf.length !== want.expectedSize) {
     problems.push(`size ${buf.length} != expected ${want.expectedSize}`)

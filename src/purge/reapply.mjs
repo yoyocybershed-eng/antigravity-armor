@@ -30,6 +30,10 @@ function isLocked(e) {
 export function purgeSummary(cfg, { workspaces = null } = {}) {
   const ws = workspaces || discoverWorkspaces(cfg)
   const revs = { binary: revOf(cfg.binaryPath), ide: revOf(cfg.asarPath) }
+  for (const b of cfg.binaryConfigs || []) {
+    if (b.name === 'agy') continue
+    revs['binary:' + b.name] = revOf(b.path)
+  }
   const stamp = readAppliedStamp(cfg)
   const bodyHash = sha16(armorBody(cfg))
   const statuses = {
@@ -37,6 +41,10 @@ export function purgeSummary(cfg, { workspaces = null } = {}) {
     ide: patchStatusIde(cfg),
     rules: patchStatusRules(cfg, { workspaces: ws }),
     hooks: patchStatusHooks(cfg, { workspaces: ws }),
+  }
+  for (const b of cfg.binaryConfigs || []) {
+    if (b.name === 'agy') continue
+    statuses['binary:' + b.name] = patchStatusBinary(cfg, b)
   }
   // 正文漂移只对「已经有戳」的宿主成立；首次打戳前不因此判脏（否则永远差一口气）
   const bodyStale = !!(stamp && stamp.layers && stamp.layers.armorHash !== bodyHash)
@@ -62,7 +70,7 @@ function layerDirty(pre, layer) {
   if (!st) return false
   if (st.blocked) return false
   if ((st.pending || 0) > 0) return true
-  if (layer === 'binary' || layer === 'ide') {
+  if (layer === 'binary' || layer === 'ide' || layer.startsWith('binary:')) {
     const want = pre.stamp?.revs?.[layer]
     return !want || want !== pre.revs[layer] || !(layer === 'binary' ? st.armored : st.patched)
   }
@@ -145,7 +153,7 @@ export async function ensureArmor(cfg, { apply = false, workspaces = null, force
     return out
   }
 
-  // ---- binary
+  // ---- binary (primary: agy)
   if (!pre.blocked.some((b) => b.layer === 'binary') && layerDirty(pre, 'binary')) {
     try {
       const r = refreshStaleOriginal(cfg, cfg.binaryPath, cfg.binary.marker)
@@ -169,8 +177,41 @@ export async function ensureArmor(cfg, { apply = false, workspaces = null, force
     }
   }
 
+  // ---- binary (additional: codex, etc.)
+  for (const b of cfg.binaryConfigs || []) {
+    if (b.name === 'agy') continue
+    const layer = 'binary:' + b.name
+    if (!pre.blocked.some((bl) => bl.layer === layer) && layerDirty(pre, layer)) {
+      try {
+        const r = refreshStaleOriginal(cfg, b.path, b.marker)
+        if (r.refreshed) out.notes.push(layer + ': 备份已刷新（' + r.reason + '）')
+        const back = restoreOriginal(cfg, b.path)
+        if (back) out.notes.push(layer + ': 先还原原件 ' + String(back.id).slice(0, 8))
+        const rep = installBinary(cfg, { apply: true, binaryConfig: b })
+        out.changed.push(layer)
+        out.needsRestart = true
+        out.notes.push(layer + ': 重打 ' + (rep.applied ?? 0) + ' 处（equal-length）')
+      } catch (e) {
+        if (isLocked(e)) {
+          out.deferred.push({ layer, reason: 'file-locked' })
+          out.ok = false
+          out.notes.push(layer + ': 文件被占用（' + (e.code || e.message) + '）')
+        } else {
+          out.blocked.push({ layer, reason: String(e.message || e) })
+          out.ok = false
+          out.notes.push(layer + ': 失败 ' + (e.message || e))
+        }
+      }
+    }
+  }
+
   // ---- ide
-  if (!pre.blocked.some((b) => b.layer === 'ide') && layerDirty(pre, 'ide')) {
+  // CLI 宿主没有独立 asar：ide.relative 与 binary.relative 指向同一个文件
+  // （端点改道已并入 binary 补丁表）。此时 binary 分支已经做过
+  // restoreOriginal + installBinary，ide 分支再 restoreOriginal 会把
+  // binary 分支的成果用原件覆盖掉 —— 同文件时 ide 分支让位给 binary。
+  const ideSharesBinaryFile = cfg.asarPath === cfg.binaryPath
+  if (!ideSharesBinaryFile && !pre.blocked.some((b) => b.layer === 'ide') && layerDirty(pre, 'ide')) {
     try {
       const r = refreshStaleOriginal(cfg, cfg.asarPath, buildReplacement(cfg))
       if (r.refreshed) out.notes.push('ide: 备份已刷新（' + r.reason + '）')
@@ -209,16 +250,22 @@ export async function ensureArmor(cfg, { apply = false, workspaces = null, force
   // ---- 复核后打戳（未落盘就只记冷却，不写假戳）
   const post = purgeSummary(cfg, { workspaces: ws })
   if (post.settled) {
+    const layers = {
+      binary: post.revs.binary && post.statuses.binary.pending === 0 ? 'ok' : 'pending',
+      ide: post.revs.ide && post.statuses.ide.pending === 0 ? 'ok' : 'pending',
+      rules: post.statuses.rules.pending === 0 ? 'ok' : 'pending',
+      hooks: post.statuses.hooks.pending === 0 ? 'ok' : 'pending',
+      armorHash: post.bodyHash,
+      changed: out.changed,
+    }
+    for (const b of cfg.binaryConfigs || []) {
+      if (b.name === 'agy') continue
+      const layer = 'binary:' + b.name
+      layers[layer] = post.revs[layer] && post.statuses[layer].pending === 0 ? 'ok' : 'pending'
+    }
     markPatchesApplied(cfg, {
       revs: post.revs,
-      layers: {
-        binary: post.revs.binary && post.statuses.binary.pending === 0 ? 'ok' : 'pending',
-        ide: post.revs.ide && post.statuses.ide.pending === 0 ? 'ok' : 'pending',
-        rules: post.statuses.rules.pending === 0 ? 'ok' : 'pending',
-        hooks: post.statuses.hooks.pending === 0 ? 'ok' : 'pending',
-        armorHash: post.bodyHash,
-        changed: out.changed,
-      },
+      layers,
       workspaces: ws,
       pendingRestart: out.needsRestart,
     })
