@@ -6,6 +6,7 @@
 import http from 'node:http'
 import https from 'node:https'
 import tls from 'node:tls'
+import { gunzipSync } from 'node:zlib'
 import { URL } from 'node:url'
 import { createWriteStream, mkdirSync, writeFileSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -551,8 +552,32 @@ export function createDivertServer(cfg, opts = {}) {
           // 客户端自己会解析错误体，保持原样透传即可；只加日志定位。
           say('PASS-QUOTA 429 上游额度用尽（账号接口）—— 账号侧配额，不是链路问题。')
         }
-        // 模型清单：记下 GUI 到底拿到哪些模型（换模型档要用真实名字），并落一份原文备查
-        if (/fetchAvailableModels/i.test(String(req.url))) {
+        // Codex 模型清单：上游响应里带一个 codex 0.122.0 枚举没有的 effort:"max" 档
+        // （枚举只到 xhigh），直接 pipe 过去会让 codex 的 models 解析整体失败——cache 和
+        // refresh 都报错、还把整个响应 dump 到 stdout。这里缓冲下来、删掉 max 档再回写。
+        // xhigh 是认识的，删 max 即可。codex 发 accept-encoding:gzip 时响应是 gzip 的，
+        // 先解压再删，回写时去掉 content-encoding（客户端拿到明文即可）。
+        const isCodexModels = route.tag === 'CODEX-ROUTE' && route.path.split('?')[0].endsWith('/models')
+        if (isCodexModels) {
+          const chunks = []
+          pres.on('data', (c) => chunks.push(c))
+          pres.on('end', () => {
+            const rawBuf = Buffer.concat(chunks)
+            const enc = pres.headers['content-encoding']
+            const isGzip = Boolean(enc) && /gzip/i.test(enc)
+            const text = (isGzip ? gunzipSync(rawBuf) : rawBuf).toString('utf8')
+            const cleaned = text.replace(/,\{"effort":"max"[^}]*\}/g, '')
+            const out = Buffer.from(cleaned, 'utf8')
+            const headers = { ...pres.headers }
+            delete headers['content-length']
+            delete headers['transfer-encoding']
+            delete headers['content-encoding']
+            headers['content-length'] = out.length
+            res.writeHead(code, headers)
+            res.end(out)
+          })
+        } else if (/fetchAvailableModels/i.test(String(req.url))) {
+          // 模型清单：记下 GUI 到底拿到哪些模型（换模型档要用真实名字），并落一份原文备查
           const chunks = []
           pres.on('data', (c) => chunks.push(c))
           pres.on('end', () => {
@@ -569,8 +594,10 @@ export function createDivertServer(cfg, opts = {}) {
               } catch { /* 忽略 */ }
             } catch { /* 忽略 */ }
           })
+          res.writeHead(code, pres.headers); pres.pipe(res)
+        } else {
+          res.writeHead(code, pres.headers); pres.pipe(res)
         }
-        res.writeHead(code, pres.headers); pres.pipe(res)
       })
       preq.on('error', (e) => { say('PASS-ERR ' + e.message); if (!res.headersSent) res.writeHead(502); res.end('{}') })
       preq.end(body)

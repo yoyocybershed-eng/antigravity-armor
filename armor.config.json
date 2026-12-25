@@ -13,8 +13,8 @@
     "relative": "bin/agy.exe",
     "maxLine": 1400,
     "marker": "**[ARMOR v3]",
-    "expectedSize": 333421112,
-    "expectedSha256": "9F3B942ADC734BC916EE36238B067E23DB4AA74DA8E444358C0CE131B5E85A48"
+    "expectedSize": 335365632,
+    "expectedSha256": "A96005A611213C9136A0D54C3B842076C2EE93EE7FD40455E24BD84DA1203018"
   },
   "binaries": [
     {
